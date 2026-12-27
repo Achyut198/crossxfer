@@ -1,0 +1,16 @@
+# Rust build artifacts
+/target/
+*.rs.bk
+
+# Packaged release artifacts (published via GitHub Releases)
+/dist/
+
+# Android local keystores & build outputs
+*.keystore
+*.jks
+*.idsig
+/android/build/
+
+# macOS metadata
+.DS_Store
+._*

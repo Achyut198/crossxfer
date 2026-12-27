@@ -1,0 +1,37 @@
+[package]
+name = "crossxfer"
+version = "0.1.0"
+edition = "2021"
+description = "Lightweight, high-speed Rust file transfer app for Apple Silicon macOS with USB (Android/iPhone) and Wi-Fi Hotspot (Android/iPhone/Windows/Mac) support"
+authors = ["CrossXfer"]
+license = "MIT"
+
+[[bin]]
+name = "crossxfer"
+path = "src/main.rs"
+
+[features]
+default = ["usb-mtp", "usb-ios"]
+usb-mtp = ["dep:mtp-rs", "dep:bytes"]
+usb-ios = ["dep:idevice"]
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "fs", "sync", "time", "signal", "process"] }
+tokio-util = { version = "0.7", features = ["io"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json", "query", "multipart"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+libc = "0.2"
+bytes = { version = "1", optional = true }
+mtp-rs = { version = "0.43", default-features = false, optional = true }
+idevice = { version = "0.1", default-features = false, features = ["ring", "usbmuxd", "afc"], optional = true }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
