@@ -268,3 +268,70 @@ async fn test_end_to_end_http_auth_upload_range_download_and_bench() {
 async fn test_usb_discovery_does_not_panic() {
     let _ = crate::usb::list_all_devices().await;
 }
+
+#[tokio::test]
+async fn test_local_browse_and_home_boundary() {
+    let server_dir = temp_test_dir("fm");
+    let cfg = AppConfig::new(
+        server_dir.clone(),
+        0,
+        Some("TestMac".into()),
+        Some("123456".into()),
+        true,
+        true,
+    );
+    let state = AppState {
+        config: cfg,
+        tracker: TransferTracker::new(),
+        peers: Arc::new(RwLock::new(HashMap::new())),
+        started_at: Instant::now(),
+    };
+    let app = server::build_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // Reject browsing outside $HOME (e.g. /etc)
+    let mut sock = TcpStream::connect(addr).await.unwrap();
+    sock.write_all(
+        b"GET /api/local/browse?path=/etc HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let mut resp = String::new();
+    sock.read_to_string(&mut resp).await.unwrap();
+    assert!(
+        resp.starts_with("HTTP/1.1 400"),
+        "expected 400 for /etc outside HOME, got: {}",
+        resp.lines().next().unwrap_or("")
+    );
+
+    // Reject non-loopback access to /api/local/browse
+    let mut sock = TcpStream::connect(addr).await.unwrap();
+    sock.write_all(
+        b"GET /api/local/browse HTTP/1.1\r\nHost: 192.168.2.1\r\nConnection: close\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let mut resp2 = String::new();
+    sock.read_to_string(&mut resp2).await.unwrap();
+    assert!(resp2.starts_with("HTTP/1.1 403"));
+
+    // Allow loopback browsing $HOME
+    let mut sock = TcpStream::connect(addr).await.unwrap();
+    let home = std::env::var("HOME").unwrap_or_default();
+    let req = format!(
+        "GET /api/local/browse?path={home} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+    );
+    sock.write_all(req.as_bytes()).await.unwrap();
+    let mut resp3 = String::new();
+    sock.read_to_string(&mut resp3).await.unwrap();
+    assert!(resp3.starts_with("HTTP/1.1 200"));
+    assert!(resp3.contains("\"places\""));
+    assert!(resp3.contains("\"entries\""));
+
+    handle.abort();
+    let _ = fs::remove_dir_all(&server_dir).await;
+}

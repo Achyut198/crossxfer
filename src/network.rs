@@ -65,7 +65,47 @@ pub fn list_endpoints(port: u16, token: &str) -> Vec<NetworkEndpoint> {
             qr_svg,
         });
     }
+
+    // On macOS, also add the friendly Bonjour/mDNS `.local` address when a Wi-Fi/LAN interface is active
+    #[cfg(target_os = "macos")]
+    if endpoints.iter().any(|e| e.kind == "wifi" || e.kind == "usb_or_lan") {
+        if let Some(host) = detect_local_hostname() {
+            let url = format!("http://{host}.local:{port}");
+            let pair_url = format!("http://{host}.local:{port}/?token={token}");
+            let qr_svg = render_qr_svg(&pair_url);
+            endpoints.push(NetworkEndpoint {
+                interface: "mDNS".into(),
+                ip: format!("{host}.local"),
+                kind: "wifi".into(),
+                label: "Wi-Fi Friendly Name (.local)".into(),
+                priority: 3,
+                url,
+                pair_url,
+                qr_svg,
+            });
+        }
+    }
+
     endpoints
+}
+
+#[cfg(target_os = "macos")]
+fn detect_local_hostname() -> Option<String> {
+    let out = std::process::Command::new("scutil")
+        .args(["--get", "LocalHostName"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() { None } else { Some(s) }
+}
+
+pub fn has_active_wifi(endpoints: &[NetworkEndpoint]) -> bool {
+    endpoints
+        .iter()
+        .any(|e| e.kind == "wifi" || e.kind == "usb_or_lan")
 }
 
 pub fn render_qr_svg(data: &str) -> String {

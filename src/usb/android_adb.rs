@@ -297,3 +297,51 @@ pub async fn push_file(
     }
     Ok(size)
 }
+
+pub async fn create_folder(serial: &str, parent_dir: &str, name: &str) -> Result<(), String> {
+    let adb = find_adb().ok_or_else(|| "ADB binary not found".to_string())?;
+    let base = if parent_dir.trim().is_empty() {
+        "/sdcard"
+    } else {
+        parent_dir.trim()
+    };
+    let target = if base.ends_with('/') {
+        format!("{base}{name}")
+    } else {
+        format!("{base}/{name}")
+    };
+    let escaped = target.replace('\'', "'\\''");
+    let out = Command::new(&adb)
+        .args(["-s", serial, "shell", &format!("mkdir -p '{escaped}'")])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .map_err(|e| format!("ADB mkdir failed: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "ADB mkdir error: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+pub async fn delete_entry(serial: &str, remote_path: &str) -> Result<(), String> {
+    let adb = find_adb().ok_or_else(|| "ADB binary not found".to_string())?;
+    let escaped = remote_path.trim().replace('\'', "'\\''");
+    let out = Command::new(&adb)
+        .args(["-s", serial, "shell", &format!("rm -rf '{escaped}'")])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .map_err(|e| format!("ADB delete failed: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "ADB delete error: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(())
+}

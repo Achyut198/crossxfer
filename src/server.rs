@@ -51,6 +51,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/usb/browse", get(usb_browse_handler))
         .route("/api/usb/pull", post(usb_pull_handler))
         .route("/api/usb/push", post(usb_push_handler))
+        .route("/api/usb/mkdir", post(usb_mkdir_handler))
+        .route("/api/usb/delete", post(usb_delete_handler))
+        .route("/api/usb/upload", put(usb_upload_handler))
+        .route("/api/local/browse", get(local_browse_handler))
+        .route("/api/local/mkdir", post(local_mkdir_handler))
+        .route("/api/local/delete", post(local_delete_handler))
         .layer(DefaultBodyLimit::disable())
         .with_state(state)
 }
@@ -121,6 +127,7 @@ struct StatusResponse {
     verify_sha256: bool,
     is_local: bool,
     hotspot_active: bool,
+    wifi_active: bool,
     uptime_secs: u64,
     pin: Option<String>,
     token: Option<String>,
@@ -143,6 +150,7 @@ async fn status_handler(
 
     let endpoints = network::list_endpoints(state.config.port, &state.config.token);
     let hotspot_active = network::has_active_hotspot(&endpoints);
+    let wifi_active = network::has_active_wifi(&endpoints);
     let peers: Vec<PeerInfo> = state.peers.read().await.values().cloned().collect();
     let pin = if local || authorized {
         Some(state.config.current_pin().await)
@@ -167,6 +175,7 @@ async fn status_handler(
         verify_sha256: state.config.verify_sha256,
         is_local: local,
         hotspot_active,
+        wifi_active,
         uptime_secs: state.started_at.elapsed().as_secs(),
         pin,
         token,
@@ -816,6 +825,7 @@ struct UsbPullRequest {
     storage_id: Option<String>,
     remote_ref: String,
     filename: String,
+    local_dir: Option<String>,
 }
 
 async fn usb_pull_handler(
@@ -826,7 +836,26 @@ async fn usb_pull_handler(
     if !is_loopback(&headers) {
         return (StatusCode::FORBIDDEN, "Local only").into_response();
     }
-    let root = state.config.current_dir().await;
+    let dest_dir = match req.local_dir.as_deref() {
+        Some(d) if !d.trim().is_empty() => match resolve_home_path(d) {
+            Ok(p) if p.is_dir() => p,
+            Ok(_) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": "Destination is not a folder" })),
+                )
+                    .into_response()
+            }
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": e })),
+                )
+                    .into_response()
+            }
+        },
+        _ => state.config.current_dir().await,
+    };
     let safe_rel = match transfer::sanitize_relative_path(&req.filename) {
         Ok(r) => r,
         Err(e) => {
@@ -837,7 +866,7 @@ async fn usb_pull_handler(
                 .into_response()
         }
     };
-    let dest = root.join(safe_rel);
+    let dest = dest_dir.join(safe_rel);
     let id = generate_id();
     let started = Instant::now();
     state
@@ -879,6 +908,8 @@ struct UsbPushRequest {
     storage_id: Option<String>,
     local_path: String,
     remote_dir: String,
+    #[serde(default)]
+    is_abs: bool,
 }
 
 async fn usb_push_handler(
@@ -889,8 +920,13 @@ async fn usb_push_handler(
     if !is_loopback(&headers) {
         return (StatusCode::FORBIDDEN, "Local only").into_response();
     }
-    let root = state.config.current_dir().await;
-    let src = match transfer::resolve_safe_path(&root, &req.local_path) {
+    let resolved = if req.is_abs {
+        resolve_home_path(&req.local_path)
+    } else {
+        let root = state.config.current_dir().await;
+        transfer::resolve_safe_path(&root, &req.local_path)
+    };
+    let src = match resolved {
         Ok(p) if p.is_file() => p,
         Ok(_) => {
             return (
@@ -944,5 +980,375 @@ async fn usb_push_handler(
             )
                 .into_response()
         }
+    }
+}
+
+#[derive(Deserialize)]
+struct UsbMkdirRequest {
+    device_id: String,
+    storage_id: Option<String>,
+    parent_ref: String,
+    name: String,
+}
+
+async fn usb_mkdir_handler(headers: HeaderMap, Json(req): Json<UsbMkdirRequest>) -> Response {
+    if !is_loopback(&headers) {
+        return (StatusCode::FORBIDDEN, "Local only").into_response();
+    }
+    match usb::create_folder(
+        &req.device_id,
+        req.storage_id.as_deref(),
+        &req.parent_ref,
+        &req.name,
+    )
+    .await
+    {
+        Ok(_) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct UsbDeleteRequest {
+    device_id: String,
+    storage_id: Option<String>,
+    remote_ref: String,
+}
+
+async fn usb_delete_handler(headers: HeaderMap, Json(req): Json<UsbDeleteRequest>) -> Response {
+    if !is_loopback(&headers) {
+        return (StatusCode::FORBIDDEN, "Local only").into_response();
+    }
+    match usb::delete_entry(&req.device_id, req.storage_id.as_deref(), &req.remote_ref).await {
+        Ok(_) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct UsbUploadQuery {
+    device_id: String,
+    storage_id: Option<String>,
+    remote_dir: String,
+    name: String,
+}
+
+/// Stream a drag-and-dropped file from the browser/Finder directly onto the connected USB phone folder.
+async fn usb_upload_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<UsbUploadQuery>,
+    body: Body,
+) -> Response {
+    if !is_loopback(&headers) {
+        return (StatusCode::FORBIDDEN, "Local only").into_response();
+    }
+    let clean_name = match transfer::sanitize_relative_path(&q.name) {
+        Ok(p) => p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("file")
+            .to_string(),
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": e })),
+            )
+                .into_response()
+        }
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!("crossxfer-usbup-{}", generate_id()));
+    let tmp_file = tmp_dir.join(&clean_name);
+    let total_hint: u64 = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+
+    let id = generate_id();
+    let started = Instant::now();
+    state
+        .tracker
+        .start(id.clone(), clean_name.clone(), TransferDirection::UsbPush, total_hint)
+        .await;
+
+    let stream = body
+        .into_data_stream()
+        .map(|res| res.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e)));
+    let reader = StreamReader::new(stream);
+    if let Err(e) =
+        transfer::write_stream_atomic(reader, &tmp_file, 0, true, None, false, None).await
+    {
+        let _ = fs::remove_dir_all(&tmp_dir).await;
+        state.tracker.fail(&id, e.clone(), started.elapsed()).await;
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response();
+    }
+
+    let push_res = usb::push_file(
+        &q.device_id,
+        q.storage_id.as_deref(),
+        &tmp_file,
+        &q.remote_dir,
+        &clean_name,
+        Some((&state.tracker, &id)),
+    )
+    .await;
+    let _ = fs::remove_dir_all(&tmp_dir).await;
+
+    match push_res {
+        Ok(bytes) => Json(serde_json::json!({
+            "ok": true,
+            "name": clean_name,
+            "bytes": bytes,
+        }))
+        .into_response(),
+        Err(e) => {
+            state.tracker.fail(&id, e.clone(), started.elapsed()).await;
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": e })),
+            )
+                .into_response()
+        }
+    }
+}
+
+fn home_dir() -> Result<std::path::PathBuf, String> {
+    let h = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .map_err(|_| "Cannot determine user home directory".to_string())?;
+    std::fs::canonicalize(&h).map_err(|e| format!("Invalid home directory: {e}"))
+}
+
+fn resolve_home_path(raw: &str) -> Result<std::path::PathBuf, String> {
+    let home = home_dir()?;
+    let cand = std::path::PathBuf::from(raw.trim());
+    let canon = std::fs::canonicalize(&cand).map_err(|e| format!("Path not accessible: {e}"))?;
+    if !canon.starts_with(&home) {
+        return Err("Access outside your home folder is restricted".into());
+    }
+    Ok(canon)
+}
+
+#[derive(Deserialize)]
+struct LocalBrowseQuery {
+    path: Option<String>,
+}
+
+async fn local_browse_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<LocalBrowseQuery>,
+) -> Response {
+    if !is_loopback(&headers) {
+        return (StatusCode::FORBIDDEN, "Local only").into_response();
+    }
+    let home = match home_dir() {
+        Ok(h) => h,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e })),
+            )
+                .into_response()
+        }
+    };
+    let dir = match q.path.as_deref() {
+        Some(p) if !p.trim().is_empty() => match resolve_home_path(p) {
+            Ok(d) if d.is_dir() => d,
+            Ok(_) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": "Not a folder" })),
+                )
+                    .into_response()
+            }
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": e })),
+                )
+                    .into_response()
+            }
+        },
+        _ => state.config.current_dir().await,
+    };
+
+    let parent = dir
+        .parent()
+        .filter(|p| p.starts_with(&home))
+        .map(|p| p.to_string_lossy().to_string());
+
+    let mut places = Vec::new();
+    let shared = state.config.current_dir().await;
+    places.push(serde_json::json!({ "label": "CrossXfer", "path": shared }));
+    for sub in ["Downloads", "Desktop", "Documents", "Pictures", "Movies"] {
+        let p = home.join(sub);
+        if p.is_dir() {
+            places.push(serde_json::json!({ "label": sub, "path": p }));
+        }
+    }
+    places.push(serde_json::json!({ "label": "Home", "path": home }));
+
+    let mut entries = Vec::new();
+    if let Ok(mut rd) = fs::read_dir(&dir).await {
+        while let Ok(Some(ent)) = rd.next_entry().await {
+            let name = ent.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') || name.ends_with(transfer::PART_SUFFIX) {
+                continue;
+            }
+            let Ok(meta) = ent.metadata().await else {
+                continue;
+            };
+            let full = ent.path();
+            let modified_epoch = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64);
+            entries.push(serde_json::json!({
+                "name": name,
+                "path": full.to_string_lossy(),
+                "is_dir": meta.is_dir(),
+                "size": if meta.is_dir() { 0 } else { meta.len() },
+                "modified_epoch": modified_epoch,
+            }));
+        }
+    }
+    entries.sort_by(|a, b| {
+        let da = a["is_dir"].as_bool().unwrap_or(false);
+        let db = b["is_dir"].as_bool().unwrap_or(false);
+        match (da, db) {
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            _ => a["name"]
+                .as_str()
+                .unwrap_or("")
+                .to_lowercase()
+                .cmp(&b["name"].as_str().unwrap_or("").to_lowercase()),
+        }
+    });
+
+    Json(serde_json::json!({
+        "path": dir,
+        "parent": parent,
+        "home": home,
+        "places": places,
+        "entries": entries,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct LocalMkdirRequest {
+    parent_dir: String,
+    name: String,
+}
+
+async fn local_mkdir_handler(headers: HeaderMap, Json(req): Json<LocalMkdirRequest>) -> Response {
+    if !is_loopback(&headers) {
+        return (StatusCode::FORBIDDEN, "Local only").into_response();
+    }
+    let parent = match resolve_home_path(&req.parent_dir) {
+        Ok(p) if p.is_dir() => p,
+        Ok(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "Parent is not a directory" })),
+            )
+                .into_response()
+        }
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": e })),
+            )
+                .into_response()
+        }
+    };
+    let clean = req.name.trim();
+    if clean.is_empty()
+        || clean.contains('/')
+        || clean.contains('\\')
+        || clean == "."
+        || clean == ".."
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Invalid folder name" })),
+        )
+            .into_response();
+    }
+    match fs::create_dir(parent.join(clean)).await {
+        Ok(_) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": format!("Create folder failed: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct LocalDeleteRequest {
+    path: String,
+}
+
+async fn local_delete_handler(headers: HeaderMap, Json(req): Json<LocalDeleteRequest>) -> Response {
+    if !is_loopback(&headers) {
+        return (StatusCode::FORBIDDEN, "Local only").into_response();
+    }
+    let home = match home_dir() {
+        Ok(h) => h,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": e })),
+            )
+                .into_response()
+        }
+    };
+    let target = match resolve_home_path(&req.path) {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": e })),
+            )
+                .into_response()
+        }
+    };
+    if target == home {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Cannot delete home folder" })),
+        )
+            .into_response();
+    }
+    let res = if target.is_dir() {
+        fs::remove_dir_all(&target).await
+    } else {
+        fs::remove_file(&target).await
+    };
+    match res {
+        Ok(_) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": format!("Delete failed: {e}") })),
+        )
+            .into_response(),
     }
 }

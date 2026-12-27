@@ -128,3 +128,48 @@ pub async fn push_file(
         Err(format!("Unknown USB device id: {device_id}"))
     }
 }
+
+pub async fn create_folder(
+    device_id: &str,
+    storage_id: Option<&str>,
+    parent_ref: &str,
+    name: &str,
+) -> Result<(), String> {
+    let clean = name.trim();
+    if clean.is_empty()
+        || clean.contains('/')
+        || clean.contains('\\')
+        || clean == "."
+        || clean == ".."
+    {
+        return Err("Invalid folder name".into());
+    }
+    if let Some(serial) = device_id.strip_prefix("adb:") {
+        android_adb::create_folder(serial, parent_ref, clean).await
+    } else if let Some(loc_or_serial) = device_id.strip_prefix("mtp:") {
+        android_mtp::create_folder(loc_or_serial, storage_id, parent_ref, clean).await
+    } else if let Some(udid) = device_id.strip_prefix("ios:") {
+        iphone_afc::create_folder(udid, parent_ref, clean).await
+    } else {
+        Err(format!("Unknown USB device id: {device_id}"))
+    }
+}
+
+pub async fn delete_entry(
+    device_id: &str,
+    storage_id: Option<&str>,
+    remote_ref: &str,
+) -> Result<(), String> {
+    if remote_ref.trim().is_empty() || remote_ref.trim() == "/" || remote_ref.trim() == "root" {
+        return Err("Refusing to delete root directory".into());
+    }
+    if let Some(serial) = device_id.strip_prefix("adb:") {
+        android_adb::delete_entry(serial, remote_ref).await
+    } else if let Some(loc_or_serial) = device_id.strip_prefix("mtp:") {
+        android_mtp::delete_entry(loc_or_serial, storage_id, remote_ref).await
+    } else if let Some(udid) = device_id.strip_prefix("ios:") {
+        iphone_afc::delete_entry(udid, remote_ref).await
+    } else {
+        Err(format!("Unknown USB device id: {device_id}"))
+    }
+}

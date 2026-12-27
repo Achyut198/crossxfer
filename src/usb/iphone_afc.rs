@@ -37,7 +37,10 @@ mod inner {
             let note = if paired {
                 Some("Pure-Rust AFC over macOS usbmuxd (accesses DCIM, Downloads, Media).".into())
             } else {
-                Some("Unlock iPhone/iPad and tap 'Trust This Computer' to enable USB transfers.".into())
+                Some(
+                    "Unlock iPhone/iPad and tap 'Trust This Computer' to enable USB transfers."
+                        .into(),
+                )
             };
             out.push(UsbDeviceSummary {
                 id: format!("ios:{}", d.udid),
@@ -64,9 +67,7 @@ mod inner {
             .map_err(|e| format!("iPhone/iPad not found on USB: {e}"))?;
         let provider = dev.to_provider(UsbmuxdAddr::default(), APP_LABEL);
         AfcClient::connect(&provider).await.map_err(|e| {
-            format!(
-                "AFC connect failed (unlock your iPhone and tap 'Trust This Computer'): {e}"
-            )
+            format!("AFC connect failed (unlock your iPhone and tap 'Trust This Computer'): {e}")
         })
     }
 
@@ -281,6 +282,30 @@ mod inner {
         }
         Ok(written)
     }
+
+    pub async fn create_folder(udid: &str, parent_dir: &str, name: &str) -> Result<(), String> {
+        let mut afc = connect_afc(udid).await?;
+        let dir = if parent_dir.trim().is_empty() {
+            "/"
+        } else {
+            parent_dir.trim()
+        };
+        let target = if dir == "/" {
+            format!("/{name}")
+        } else {
+            format!("{}/{name}", dir.trim_end_matches('/'))
+        };
+        afc.mk_dir(&target)
+            .await
+            .map_err(|e| format!("AFC mkdir failed: {e}"))
+    }
+
+    pub async fn delete_entry(udid: &str, remote_path: &str) -> Result<(), String> {
+        let mut afc = connect_afc(udid).await?;
+        afc.remove_all(remote_path)
+            .await
+            .map_err(|e| format!("AFC delete failed: {e}"))
+    }
 }
 
 #[cfg(feature = "usb-ios")]
@@ -314,5 +339,15 @@ pub async fn push_file(
     _: &str,
     _: Option<(&TransferTracker, &str)>,
 ) -> Result<u64, String> {
+    Err("Built without usb-ios feature".into())
+}
+
+#[cfg(not(feature = "usb-ios"))]
+pub async fn create_folder(_: &str, _: &str, _: &str) -> Result<(), String> {
+    Err("Built without usb-ios feature".into())
+}
+
+#[cfg(not(feature = "usb-ios"))]
+pub async fn delete_entry(_: &str, _: &str) -> Result<(), String> {
     Err("Built without usb-ios feature".into())
 }

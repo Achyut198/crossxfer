@@ -39,7 +39,9 @@ mod inner {
                     serial: d.serial_number,
                     link_speed: speed,
                     status: "ready".into(),
-                    note: Some("Pure-Rust MTP over native macOS IOKit (no USB Debugging needed).".into()),
+                    note: Some(
+                        "Pure-Rust MTP over native macOS IOKit (no USB Debugging needed).".into(),
+                    ),
                     location_id: Some(d.location_id),
                 }
             })
@@ -52,9 +54,9 @@ mod inner {
                 return Ok(dev);
             }
         }
-        MtpDevice::open_by_serial(loc_or_serial)
-            .await
-            .map_err(|e| format!("Failed to open Android MTP device (unlock phone & select File Transfer): {e}"))
+        MtpDevice::open_by_serial(loc_or_serial).await.map_err(|e| {
+            format!("Failed to open Android MTP device (unlock phone & select File Transfer): {e}")
+        })
     }
 
     fn parse_handle(raw: Option<&str>) -> Option<ObjectHandle> {
@@ -107,7 +109,10 @@ mod inner {
             .map(StorageId);
 
         let storage = match target_id {
-            Some(tid) => storages.iter().find(|s| s.id() == tid).unwrap_or(&storages[0]),
+            Some(tid) => storages
+                .iter()
+                .find(|s| s.id() == tid)
+                .unwrap_or(&storages[0]),
             None => &storages[0],
         };
 
@@ -139,7 +144,9 @@ mod inner {
         });
 
         let selected_storage_id = storage.id().0.to_string();
-        let cur_path = parent.map(|h| h.0.to_string()).unwrap_or_else(|| "root".into());
+        let cur_path = parent
+            .map(|h| h.0.to_string())
+            .unwrap_or_else(|| "root".into());
         let _ = dev.close().await;
 
         Ok(UsbBrowseResponse {
@@ -170,8 +177,13 @@ mod inner {
             .map_err(|e| format!("Failed to read storages: {e}"))?;
         let target_id = storage_id.and_then(|s| s.parse::<u64>().ok()).map(StorageId);
         let storage = match target_id {
-            Some(tid) => storages.iter().find(|s| s.id() == tid).unwrap_or(&storages[0]),
-            None => storages.first().ok_or_else(|| "No storage available".to_string())?,
+            Some(tid) => storages
+                .iter()
+                .find(|s| s.id() == tid)
+                .unwrap_or(&storages[0]),
+            None => storages
+                .first()
+                .ok_or_else(|| "No storage available".to_string())?,
         };
 
         if let Some(parent) = local_dest.parent() {
@@ -251,8 +263,13 @@ mod inner {
             .map_err(|e| format!("Failed to read storages: {e}"))?;
         let target_id = storage_id.and_then(|s| s.parse::<u64>().ok()).map(StorageId);
         let storage = match target_id {
-            Some(tid) => storages.iter().find(|s| s.id() == tid).unwrap_or(&storages[0]),
-            None => storages.first().ok_or_else(|| "No storage available".to_string())?,
+            Some(tid) => storages
+                .iter()
+                .find(|s| s.id() == tid)
+                .unwrap_or(&storages[0]),
+            None => storages
+                .first()
+                .ok_or_else(|| "No storage available".to_string())?,
         };
 
         let meta = fs::metadata(local_src)
@@ -292,6 +309,69 @@ mod inner {
         }
         Ok(size)
     }
+
+    pub async fn create_folder(
+        loc_or_serial: &str,
+        storage_id: Option<&str>,
+        parent_handle_str: &str,
+        name: &str,
+    ) -> Result<(), String> {
+        let dev = open_device(loc_or_serial).await?;
+        let storages = dev
+            .storages()
+            .await
+            .map_err(|e| format!("Failed to read storages: {e}"))?;
+        let target_id = storage_id.and_then(|s| s.parse::<u64>().ok()).map(StorageId);
+        let storage = match target_id {
+            Some(tid) => storages
+                .iter()
+                .find(|s| s.id() == tid)
+                .unwrap_or(&storages[0]),
+            None => storages
+                .first()
+                .ok_or_else(|| "No storage available".to_string())?,
+        };
+        let parent = parse_handle(Some(parent_handle_str));
+        let res = storage
+            .create_folder(parent, name)
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("MTP create folder failed: {e}"));
+        let _ = dev.close().await;
+        res
+    }
+
+    pub async fn delete_entry(
+        loc_or_serial: &str,
+        storage_id: Option<&str>,
+        handle_str: &str,
+    ) -> Result<(), String> {
+        let handle_num: u64 = handle_str
+            .trim()
+            .parse()
+            .map_err(|_| format!("Invalid MTP object handle: {handle_str}"))?;
+        let dev = open_device(loc_or_serial).await?;
+        let storages = dev
+            .storages()
+            .await
+            .map_err(|e| format!("Failed to read storages: {e}"))?;
+        let target_id = storage_id.and_then(|s| s.parse::<u64>().ok()).map(StorageId);
+        let storage = match target_id {
+            Some(tid) => storages
+                .iter()
+                .find(|s| s.id() == tid)
+                .unwrap_or(&storages[0]),
+            None => storages
+                .first()
+                .ok_or_else(|| "No storage available".to_string())?,
+        };
+        let res = storage
+            .delete(ObjectHandle(handle_num))
+            .await
+            .map_err(|e| format!("MTP delete failed: {e}"));
+        let _ = dev.close().await;
+        res
+    }
 }
 
 #[cfg(feature = "usb-mtp")]
@@ -327,5 +407,15 @@ pub async fn push_file(
     _: &str,
     _: Option<(&TransferTracker, &str)>,
 ) -> Result<u64, String> {
+    Err("Built without usb-mtp feature".into())
+}
+
+#[cfg(not(feature = "usb-mtp"))]
+pub async fn create_folder(_: &str, _: Option<&str>, _: &str, _: &str) -> Result<(), String> {
+    Err("Built without usb-mtp feature".into())
+}
+
+#[cfg(not(feature = "usb-mtp"))]
+pub async fn delete_entry(_: &str, _: Option<&str>, _: &str) -> Result<(), String> {
     Err("Built without usb-mtp feature".into())
 }
